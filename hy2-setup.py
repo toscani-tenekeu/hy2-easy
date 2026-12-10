@@ -30,6 +30,7 @@ import tempfile
 import ssl
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -622,6 +623,7 @@ def make_server(port, path, link, svg, expires, code, notify, tls=None):
     """Page protégée : il faut le code (affiché seulement dans le terminal). 3 erreurs => verrouillée.
     path = "" : la page est à la racine du domaine (adresse la plus courte possible)."""
     st = {"tries": 0, "locked": False}
+    marker = secrets.token_hex(8)  # permet de vérifier que le domaine arrive bien sur CETTE page
 
     class H(http.server.BaseHTTPRequestHandler):
         def _send(self, status, body, ctype="text/html; charset=utf-8"):
@@ -631,6 +633,7 @@ def make_server(port, path, link, svg, expires, code, notify, tls=None):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Robots-Tag", "noindex")
+            self.send_header("X-Hy2-Page", marker)
             self.end_headers()
             self.wfile.write(body)
 
@@ -699,7 +702,24 @@ def make_server(port, path, link, svg, expires, code, notify, tls=None):
         ctx.load_cert_chain(*tls)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     srv.state = st
+    srv.marker = marker
     return srv
+
+
+def check_page(domain, web_port, marker, timeout=10):
+    """https://domaine affiche-t-il notre page ? (True|False|None, explication). None = pas vérifiable d'ici."""
+    req = urllib.request.Request(f"https://{domain}/", headers={"User-Agent": "hy2-setup"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            status, headers = r.status, r.headers
+    except urllib.error.HTTPError as e:
+        status, headers = e.code, e.headers
+    except Exception as e:
+        return None, f"impossible de vérifier depuis ce serveur ({str(e)[:60]}) : ouvre l'adresse pour tester"
+    if headers.get("X-Hy2-Page") == marker:
+        return True, f"https://{domain} affiche bien la page"
+    return False, (f"https://{domain} répond {status} sans afficher cette page : ton domaine ne redirige "
+                   f"probablement pas vers le port {web_port}")
 
 
 def publish_page(domain, web_port, link, minutes=LINK_MINUTES, tls=None):
@@ -720,6 +740,10 @@ def publish_page(domain, web_port, link, minutes=LINK_MINUTES, tls=None):
     say(f"   https://{domain}/s?code={code}")
     say("   Ctrl+C pour tout arrêter plus tôt.\n")
     try:
+        ok, why = check_page(domain, web_port, srv.marker)
+        say(f"  [page web] {why}", G if ok else Y if ok is None else R)
+        if ok is False:
+            say("  Corrige le port chez ton hébergeur, ou fais Ctrl+C puis « hy2 page » avec le bon port.\n", Y)
         while time.time() < expires and not srv.state["locked"]:
             left = int(expires - time.time())
             print(f"\r  Lien encore valable {left // 60}:{left % 60:02d} ", end="", flush=True)
@@ -1128,6 +1152,9 @@ def page_mode():
     v = ask("Port HTTP interne vers lequel ton domaine redirige", str(st.get("web_port") or ""))
     if not v.isdigit() or not tcp_port_free(int(v)):
         die("port invalide ou déjà utilisé")
+    st["web_port"] = int(v)  # reproposé la prochaine fois
+    with open(STATE, "w") as f:
+        json.dump(st, f)
     publish_page(st["domain"], int(v), link,
                  tls=(f"{CONF_DIR}/cert.pem", f"{CONF_DIR}/key.pem") if st.get("web_tls") and int(v) == 443 else None)
     say("\n==============================", G)
